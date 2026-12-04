@@ -7,6 +7,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Roteiro Foz do Iguaçu">
 <title>Roteiro GPS: Guará II (DF) → Foz do Iguaçu (PR)</title>
+<link rel="icon" type="image/x-icon" href="favicon.ico">
+<link rel="shortcut icon" type="image/x-icon" href="favicon.ico">
 <style>
   :root {
     --primary: #1f4e78;
@@ -1266,7 +1268,7 @@
     </div>
 
     <div id="radar-sync-info" class="radar-footnote">
-      Alertas: <strong>2 km</strong> e <strong>1,5 km</strong> (2 bipes) • <strong>300m / 200m / 100m</strong> (3 bipes) e <strong>50m</strong> (intermitente) acima do limite.
+      Alerta exclusivo: radar à frente no curso (≤ 28°), abaixo de <strong>500 m</strong> e acima do limite de velocidade.
     </div>
   </div>
 </div>
@@ -1469,6 +1471,8 @@ function parsePardalCsv(csvText, uf) {
     const kind = idxKind >= 0 && cols[idxKind] ? cols[idxKind] : "FIXED";
     const source = idxSource >= 0 && cols[idxSource] ? cols[idxSource] : uf;
     const dirDeg = idxDir >= 0 && cols[idxDir] ? cols[idxDir] : "";
+    const dirDegParsed = dirDeg !== "" ? parseFloat(dirDeg) : NaN;
+    const dirDegNum = !Number.isNaN(dirDegParsed) ? ((dirDegParsed % 360) + 360) % 360 : null;
 
     const kindLabel = kind === "SECTION" ? "Radar de trecho" : (kind === "RED_LIGHT" ? "Avanço/Radar" : "Radar fixo");
     parsed.push({
@@ -1479,7 +1483,8 @@ function parsePardalCsv(csvText, uf) {
       lat,
       lon,
       distIda,
-      corridorDistKm
+      corridorDistKm,
+      dirDegNum
     });
   }
   return parsed;
@@ -1536,7 +1541,7 @@ async function refreshRadarsFromPardal() {
 function updateRadarSyncFootnote() {
   const el = document.getElementById("radar-sync-info");
   if (!el) return;
-  el.innerHTML = `${radarSyncStatus} • Alertas: <strong>2km/1,5km</strong> (2 bipes) • <strong>300m/200m/100m</strong> (3 bipes) • <strong>50m</strong> (intermitente) acima do limite.`;
+  el.innerHTML = `${radarSyncStatus} • Alerta exclusivo: radar à frente (≤ 28°), &lt; <strong>500 m</strong> e acima do limite.`;
 }
 
 function getOrderedRadars() {
@@ -1555,7 +1560,85 @@ function getOrderedRadars() {
 
 
 
-let triggeredRadarStages = {};
+let latestUserHeading = null;
+
+function toRadians(deg) {
+  return deg * Math.PI / 180;
+}
+
+function toDegrees(rad) {
+  return rad * 180 / Math.PI;
+}
+
+function calculateBearingDeg(lat1, lon1, lat2, lon2) {
+  const phi1 = toRadians(lat1);
+  const phi2 = toRadians(lat2);
+  const dLambda = toRadians(lon2 - lon1);
+  const y = Math.sin(dLambda) * Math.cos(phi2);
+  const x = Math.cos(phi1) * Math.sin(phi2) -
+            Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
+  const brng = toDegrees(Math.atan2(y, x));
+  return (brng + 360) % 360;
+}
+
+function angularDiffDeg(a, b) {
+  const diff = Math.abs(a - b) % 360;
+  return diff > 180 ? 360 - diff : diff;
+}
+
+function getRouteCourseAtDistIda(distIda) {
+  if (idaStops.length < 2) return null;
+  let segIdx = 0;
+  for (let i = 0; i < idaStops.length - 1; i++) {
+    if (distIda >= idaStops[i].distAcum && distIda <= idaStops[i + 1].distAcum) {
+      segIdx = i;
+      break;
+    }
+    if (distIda > idaStops[i + 1].distAcum) {
+      segIdx = i;
+    }
+  }
+  const a = idaStops[segIdx];
+  const b = idaStops[segIdx + 1];
+  const bearingIda = calculateBearingDeg(a.lat, a.lon, b.lat, b.lon);
+  return direction === "volta" ? (bearingIda + 180) % 360 : bearingIda;
+}
+
+function isRadarAheadAndCompatible(radar, userCoords, userHeading, approxTraveledKm) {
+  const routeCourse = getRouteCourseAtDistIda(radar.distIda);
+
+  // Compatibilidade com o sentido do radar (quando o CSV fornece direction_deg)
+  if (typeof radar.dirDegNum === "number" && !Number.isNaN(radar.dirDegNum)) {
+    const refHeading = (typeof userHeading === "number" && !Number.isNaN(userHeading))
+      ? userHeading
+      : routeCourse;
+    if (refHeading !== null && angularDiffDeg(radar.dirDegNum, refHeading) > 65) {
+      return false;
+    }
+  }
+
+  if (userCoords && typeof userCoords.lat === "number" && typeof userCoords.lon === "number") {
+    const bearingToRadar = calculateBearingDeg(userCoords.lat, userCoords.lon, radar.lat, radar.lon);
+    if (typeof userHeading === "number" && !Number.isNaN(userHeading)) {
+      // Cone frontal estrito <= 28 graus em relação ao rumo atual do GPS
+      if (angularDiffDeg(userHeading, bearingToRadar) > 28) {
+        return false;
+      }
+      // Compatibilidade com o sentido da via no trecho
+      if (routeCourse !== null && angularDiffDeg(userHeading, routeCourse) > 75) {
+        return false;
+      }
+      return true;
+    }
+    // Veículo parado / sem rumo definido: filtra pelo sentido da via do trecho
+    if (routeCourse !== null) {
+      return angularDiffDeg(routeCourse, bearingToRadar) <= 65;
+    }
+  }
+
+  // Fallback sem GPS ativo: usa progressão ao longo da rota
+  return radar.distRoute >= approxTraveledKm;
+}
 
 function playRadarToneSequence(pattern) {
   if (!radarSoundEnabled) return;
@@ -1581,16 +1664,10 @@ function playRadarToneSequence(pattern) {
     };
 
     if (pattern === "double_fast") {
-      // Dois bipes rápidos
       playTone(840, 0.00, 0.10, "sine");
       playTone(960, 0.14, 0.10, "sine");
-    } else if (pattern === "triple_fast") {
-      // Três bipes rápidos
-      playTone(1040, 0.00, 0.09, "sawtooth");
-      playTone(1180, 0.13, 0.09, "sawtooth");
-      playTone(1320, 0.26, 0.11, "sawtooth");
     } else if (pattern === "intermittent") {
-      // Bipes intermitentes contínuos enquanto <= 50m e acima da velocidade
+      // Bipes intermitentes contínuos apenas quando < 500m e acima do limite
       const now = Date.now();
       if (now - lastBeepTs < 550) return;
       lastBeepTs = now;
@@ -1630,22 +1707,30 @@ function updateRadarUI() {
   const radars = getOrderedRadars();
   const activeIdx = (passedUpToIndex >= 0 && passedUpToIndex < stops.length) ? passedUpToIndex : 0;
   const approxTraveledKm = stops[activeIdx].distAcum;
+  const hasValidHeading = typeof latestUserHeading === "number" && !Number.isNaN(latestUserHeading);
 
   let nextRadar = null;
 
-  for (let i = 0; i < radars.length; i++) {
-    const r = radars[i];
-    let distKm;
-    let passed = false;
-    if (latestUserCoords) {
+  if (latestUserCoords) {
+    // Seleciona o radar mais próximo que esteja estritamente à frente no curso e compatível com a via
+    let bestDistKm = Infinity;
+    for (let i = 0; i < radars.length; i++) {
+      const r = radars[i];
+      if (!isRadarAheadAndCompatible(r, latestUserCoords, latestUserHeading, approxTraveledKm)) {
+        continue;
+      }
       const straight = haversineKm(latestUserCoords.lat, latestUserCoords.lon, r.lat, r.lon);
-      distKm = straight * 1.15;
-      passed = (r.distRoute + 1.0 < approxTraveledKm) && (distKm > 1.2);
-    } else {
-      distKm = Math.max(0, r.distRoute - approxTraveledKm);
-      passed = r.distRoute < approxTraveledKm;
+      const distKm = straight * 1.15;
+      if (distKm < bestDistKm) {
+        bestDistKm = distKm;
+        nextRadar = { ...r, distKm };
+      }
     }
-    if (!passed) {
+  } else {
+    for (let i = 0; i < radars.length; i++) {
+      const r = radars[i];
+      if (!isRadarAheadAndCompatible(r, null, null, approxTraveledKm)) continue;
+      const distKm = Math.max(0, r.distRoute - approxTraveledKm);
       nextRadar = { ...r, distKm };
       break;
     }
@@ -1664,74 +1749,39 @@ function updateRadarUI() {
 
   if (!nextRadar) {
     if (heroCard) heroCard.classList.remove("alert-warn", "alert-danger");
-    if (badgeEl) badgeEl.textContent = radars.length > 0 ? "✓ Trecho concluído" : "● Base Pardal";
+    if (badgeEl) badgeEl.textContent = radars.length > 0 ? "✓ Sem radar à frente" : "● Base Pardal";
     if (limitEl) limitEl.textContent = "--";
-    if (titleEl) titleEl.textContent = radars.length > 0 ? "Sem próximos radares no trajeto" : "Aguardando radares da base Pardal";
+    if (titleEl) {
+      titleEl.textContent = radars.length > 0
+        ? (hasValidHeading ? "Nenhum radar à frente no curso (≤ 28°)" : "Sem próximos radares no trajeto")
+        : "Aguardando radares da base Pardal";
+    }
     if (subEl) subEl.textContent = direction === "volta" ? `Chegada em ${ORIGIN_CITY}` : `Chegada em ${DEST_CITY}`;
-    if (distEl) distEl.textContent = radars.length > 0 ? "0,0 km" : "--";
+    if (distEl) distEl.textContent = radars.length > 0 ? "--" : "--";
     return;
   }
 
   const distMeters = nextRadar.distKm * 1000;
   const isOverLimit = roundedSpeed > nextRadar.limite;
-  const radarKey = `${direction}_${nextRadar.id}`;
-  if (!triggeredRadarStages[radarKey]) {
-    triggeredRadarStages[radarKey] = {};
-  }
-  const stages = triggeredRadarStages[radarKey];
+  // Regra única: alerta visual vermelho pulsante e bip intermitente apenas quando:
+  // 1) radar à frente no curso (com rumo válido), 2) distância < 500m e 3) velocidade GPS > limite
+  const isDanger = hasValidHeading && (distMeters < 500) && isOverLimit;
 
-  // Limpa estágios caso o motorista se afaste novamente (ex.: simulação/retorno)
-  if (distMeters > 2100) stages.s2000 = false;
-  if (distMeters > 1600) stages.s1500 = false;
-  if (distMeters > 350) stages.s300 = false;
-  if (distMeters > 250) stages.s200 = false;
-  if (distMeters > 140) stages.s100 = false;
-
-  // Acionamentos sonoros conforme distância e velocidade:
-  // a) 2km (<= 2000m) - 2 bipes rápidos (qualquer velocidade)
-  if (distMeters <= 2000 && !stages.s2000) {
-    stages.s2000 = true;
-    playRadarToneSequence("double_fast");
-  }
-  // b) 1,5km (<= 1500m) - 2 bipes rápidos (qualquer velocidade)
-  if (distMeters <= 1500 && !stages.s1500) {
-    stages.s1500 = true;
-    playRadarToneSequence("double_fast");
-  }
-  // c) 300m (<= 300m) - 3 bipes rápidos (somente acima da velocidade)
-  if (distMeters <= 300 && isOverLimit && !stages.s300) {
-    stages.s300 = true;
-    playRadarToneSequence("triple_fast");
-  }
-  // d) 200m (<= 200m) - 3 bipes rápidos (somente acima da velocidade)
-  if (distMeters <= 200 && isOverLimit && !stages.s200) {
-    stages.s200 = true;
-    playRadarToneSequence("triple_fast");
-  }
-  // e) 100m (<= 100m) - 3 bipes rápidos (somente acima da velocidade)
-  if (distMeters <= 100 && isOverLimit && !stages.s100) {
-    stages.s100 = true;
-    playRadarToneSequence("triple_fast");
-  }
-  // f) 50m (<= 50m) - bipes intermitentes (somente acima da velocidade)
-  if (distMeters <= 50 && isOverLimit) {
+  if (isDanger) {
     playRadarToneSequence("intermittent");
   }
 
-  const isNear = distMeters <= 2000;
-  const isDanger = distMeters <= 300 && isOverLimit;
-
   if (heroCard) {
-    heroCard.classList.toggle("alert-warn", isNear && !isDanger);
+    heroCard.classList.remove("alert-warn");
     heroCard.classList.toggle("alert-danger", isDanger);
   }
   if (badgeEl) {
     if (isDanger) {
       badgeEl.textContent = `⚠️ REDUZA! LIMITE ${nextRadar.limite} KM/H`;
-    } else if (isNear) {
-      badgeEl.textContent = `● Radar à frente (${nextRadar.distKm.toFixed(1).replace(".", ",")} km)`;
+    } else if (!hasValidHeading) {
+      badgeEl.textContent = "● Aguardando rumo GPS";
     } else {
-      badgeEl.textContent = "● Próximo Radar";
+      badgeEl.textContent = "● Radar à frente";
     }
   }
   if (limitEl) limitEl.textContent = String(nextRadar.limite);
@@ -2065,6 +2115,7 @@ function toggleGPS() {
     watchId = null;
     prevGpsFix = null;
     latestUserCoords = null;
+    latestUserHeading = null;
     btn.textContent = "Ativar GPS";
     btn.classList.remove("active");
     setGpsBanner("Monitoramento GPS pausado.", "");
@@ -2095,15 +2146,29 @@ function onGpsSuccess(position) {
   latestUserCoords = { lat: userLat, lon: userLon };
 
   let speedKmh = 0;
+  let distDeltaKm = 0;
+  if (prevGpsFix) {
+    distDeltaKm = haversineKm(prevGpsFix.lat, prevGpsFix.lon, userLat, userLon);
+  }
   if (typeof position.coords.speed === "number" && !isNaN(position.coords.speed) && position.coords.speed >= 0) {
     speedKmh = position.coords.speed * 3.6;
   } else if (prevGpsFix && nowTs > prevGpsFix.ts) {
     const dtHours = (nowTs - prevGpsFix.ts) / 3600000;
-    const distDeltaKm = haversineKm(prevGpsFix.lat, prevGpsFix.lon, userLat, userLon);
     if (dtHours > 0 && distDeltaKm > 0.003) speedKmh = distDeltaKm / dtHours;
   }
-  prevGpsFix = { lat: userLat, lon: userLon, ts: nowTs };
   if (speedKmh < 2.5) speedKmh = 0;
+
+  // Determina rumo válido somente quando o veículo está em movimento
+  if (speedKmh >= 4) {
+    if (typeof position.coords.heading === "number" && !Number.isNaN(position.coords.heading) && position.coords.heading >= 0 && position.coords.heading <= 360) {
+      latestUserHeading = position.coords.heading % 360;
+    } else if (prevGpsFix && distDeltaKm >= 0.008) {
+      latestUserHeading = calculateBearingDeg(prevGpsFix.lat, prevGpsFix.lon, userLat, userLon);
+    }
+  } else {
+    latestUserHeading = null;
+  }
+  prevGpsFix = { lat: userLat, lon: userLon, ts: nowTs };
   updateSpeedometerUI(speedKmh, `Velocidade real via GPS (precisão ±${accuracy}m)`);
 
   let highestMatchedIdx = -1, nearestIdx = 0, nearestDist = Infinity;
